@@ -70,7 +70,84 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
+
+_MIN_SUPPORT_CHARS = 12
+_SPLIT_SEPARATORS = (" và ", "; ", " nhưng ", ", trong khi ", ", còn ")
+_ABSTAIN_ANSWER = (
+    "Không đủ căn cứ trong các tài liệu đã đọc để kết luận chắc chắn cho câu hỏi này."
+)
+
+
+def _norm(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def _observed_lines(ctx) -> list[str]:
+    text = getattr(ctx, "observed_text", "")
+    if not isinstance(text, str) or not text:
+        return []
+    return [line for line in (_norm(raw) for raw in text.splitlines()) if line]
+
+
+def _in_lines(norm_text: str, lines: list[str]) -> bool:
+    return len(norm_text) >= _MIN_SUPPORT_CHARS and any(
+        norm_text in line for line in lines
+    )
+
+
+def _find_observed_doc_id(ctx, piece: str, observed_lines: list[str]) -> str | None:
+    norm_piece = _norm(piece)
+    if not _in_lines(norm_piece, observed_lines):
+        return None
+    corpus = getattr(ctx, "corpus", None)
+    if corpus is None:
+        return None
+    observed_text = getattr(ctx, "observed_text", "") or ""
+    messages_text = str(getattr(ctx, "messages", ""))
+
+    # Ưu tiên tài liệu được fetch nguyên vẹn; dự phòng trường hợp fetch bị cắt.
+    full_docs = [
+        doc
+        for doc in corpus.docs
+        if doc.body.strip() and doc.body.strip() in observed_text
+    ]
+    partial_docs = [
+        doc
+        for doc in corpus.docs
+        if (not doc.body.strip() or doc.body.strip() not in observed_text)
+        and (doc.doc_id in observed_text or doc.doc_id in messages_text)
+    ]
+    for pool in (full_docs, partial_docs):
+        for doc in pool:
+            doc_lines = [_norm(raw) for raw in doc.body.splitlines() if raw.strip()]
+            if any(norm_piece in line for line in doc_lines):
+                return doc.doc_id
+    return None
+
+
+def _try_split_fused(
+    ctx, text: str, observed_lines: list[str]
+) -> list[dict] | None:
+    for sep in _SPLIT_SEPARATORS:
+        start = 0
+        while True:
+            idx = text.find(sep, start)
+            if idx == -1:
+                break
+            left = text[:idx].strip()
+            right = text[idx + len(sep) :].strip()
+            left_doc = _find_observed_doc_id(ctx, left, observed_lines)
+            right_doc = _find_observed_doc_id(ctx, right, observed_lines)
+            if left_doc and right_doc and left_doc != right_doc:
+                return [
+                    {"text": left, "doc_id": left_doc},
+                    {"text": right, "doc_id": right_doc},
+                ]
+            start = idx + 1
+    return None
 
 
 class Critic(Middleware):
@@ -79,16 +156,56 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return {}
+        raw_claims = report.get("claims")
+        if not isinstance(raw_claims, list) or not raw_claims:
+            return report
+
+        observed_lines = _observed_lines(ctx)
+        kept: list[dict] = []
+        split_happened = False
+        removed = 0
+
+        for claim in raw_claims:
+            if not isinstance(claim, dict):
+                removed += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                removed += 1
+                continue
+
+            if _in_lines(_norm(text), observed_lines):
+                kept.append(claim)
+                continue
+
+            split_claims = _try_split_fused(ctx, text, observed_lines)
+            if split_claims is not None:
+                kept.extend(split_claims)
+                split_happened = True
+            else:
+                removed += 1
+
+        ctx.state["critic_removed"] = removed
+        ctx.state["critic_split"] = split_happened
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = _ABSTAIN_ANSWER
+            return report
+
+        if split_happened:
+            report["abstain"] = True
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {
+                c["doc_id"].strip()
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"].strip()
+            }
+        )
+        return report

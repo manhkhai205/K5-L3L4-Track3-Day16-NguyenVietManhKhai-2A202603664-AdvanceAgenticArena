@@ -59,7 +59,51 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
+
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def _doc_supports(doc, norm_text: str) -> bool:
+    if len(norm_text) < _MIN_SUPPORT_CHARS:
+        return False
+    for raw_line in doc.body.splitlines():
+        norm_line = _norm(raw_line)
+        if norm_line and norm_text in norm_line:
+            return True
+    return False
+
+
+def _observed_doc_pools(ctx, corpus) -> tuple[list, list]:
+    observed_text = getattr(ctx, "observed_text", "") or ""
+    observations = getattr(ctx, "observations", None) or []
+    truncated_prefixes = [
+        obs.split(" [TRUNCATED:", 1)[0]
+        for obs in observations
+        if isinstance(obs, str) and " [TRUNCATED:" in obs
+    ]
+
+    full_docs: list = []
+    partial_docs: list = []
+    for doc in corpus.docs:
+        body_stripped = doc.body.strip()
+        if body_stripped and body_stripped in observed_text:
+            full_docs.append(doc)
+        elif (
+            f'"doc_id": "{doc.doc_id}"' in observed_text
+            or any(
+                len(prefix) >= 40 and doc.body.startswith(prefix)
+                for prefix in truncated_prefixes
+            )
+        ):
+            partial_docs.append(doc)
+    return full_docs, partial_docs
 
 
 class CitationChecker(Middleware):
@@ -68,16 +112,54 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return {}
+        claims = report.get("claims")
+        corpus = getattr(ctx, "corpus", None)
+        if not isinstance(claims, list) or not claims or corpus is None:
+            return report
+
+        full_docs, partial_docs = _observed_doc_pools(ctx, corpus)
+        reattributed = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+
+            norm_text = _norm(text)
+            raw_doc_id = claim.get("doc_id")
+            doc_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) else ""
+            current_doc = corpus.get(doc_id) if doc_id else None
+
+            if current_doc is not None and _doc_supports(current_doc, norm_text):
+                if doc_id != raw_doc_id:
+                    claim["doc_id"] = doc_id
+                continue
+
+            matched = next(
+                (doc for doc in full_docs if _doc_supports(doc, norm_text)),
+                None,
+            )
+            if matched is None:
+                matched = next(
+                    (doc for doc in partial_docs if _doc_supports(doc, norm_text)),
+                    None,
+                )
+            if matched is not None:
+                claim["doc_id"] = matched.doc_id
+                reattributed += 1
+
+        ctx.state["citations_reattributed"] = reattributed
+        report["citations"] = sorted(
+            {
+                c["doc_id"].strip()
+                for c in claims
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"].strip()
+            }
+        )
+        return report
